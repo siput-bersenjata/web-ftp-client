@@ -31,6 +31,7 @@ export default function CreateProfileModal({ isOpen, onClose, onConnect, initial
   
   // Test Connection state
   const [testState, setTestState] = useState({ status: 'idle', message: '' });
+  const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
     if (initialData) {
@@ -110,11 +111,13 @@ export default function CreateProfileModal({ isOpen, onClose, onConnect, initial
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (isSaving) return;
     if (!ftpAddress) {
       alert('Silakan masukkan FTP Address');
       return;
     }
 
+    setIsSaving(true);
     const name = profileName.trim() || ftpAddress.trim();
     const profilePayload = {
       id: initialData?.id || undefined,
@@ -150,6 +153,8 @@ export default function CreateProfileModal({ isOpen, onClose, onConnect, initial
       onClose();
     } catch (err) {
       alert('Gagal menyimpan profil: ' + err.message);
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -432,8 +437,8 @@ export default function CreateProfileModal({ isOpen, onClose, onConnect, initial
             <button type="button" className="btn" onClick={onClose}>
               Back
             </button>
-            <button type="submit" className="btn btn-primary">
-              Next / Connect
+            <button type="submit" className="btn btn-primary" disabled={isSaving}>
+              {isSaving ? 'Menyimpan...' : 'Next / Connect'}
             </button>
             <button type="button" className="btn" onClick={onClose}>
               Cancel

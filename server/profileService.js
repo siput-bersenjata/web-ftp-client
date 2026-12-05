@@ -20,10 +20,31 @@ async function ensureDataFile() {
   }
 }
 
+function profileFp(p) {
+  return [
+    String(p.protocol || 'ftp').trim().toLowerCase(),
+    String(p.host || '').trim().toLowerCase(),
+    Number(p.port) || (p.protocol === 'sftp' ? 22 : 21),
+    String(p.username || '').trim().toLowerCase(),
+    String(p.name || p.host || '').trim().toLowerCase()
+  ].join('|');
+}
+
+function dedupeProfiles(list) {
+  const map = new Map();
+  for (const p of list || []) {
+    if (!p || !p.id) continue;
+    const fp = profileFp(p);
+    if (!map.has(fp)) map.set(fp, p);
+  }
+  return Array.from(map.values());
+}
+
 async function getProfiles() {
   await ensureDataFile();
   try {
-    return await fs.readJson(PROFILES_FILE);
+    const raw = await fs.readJson(PROFILES_FILE);
+    return dedupeProfiles(raw);
   } catch (err) {
     console.error('Error reading profiles:', err);
     return defaultProfiles;
@@ -33,19 +54,22 @@ async function getProfiles() {
 async function saveProfile(profileData) {
   await ensureDataFile();
   const profiles = await getProfiles();
-  const id = profileData.id || `prof-${Date.now()}`;
-  
+  const port = Number(profileData.port) || (profileData.protocol === 'sftp' ? 22 : 21);
+  const fp = profileFp({ ...profileData, port });
+  const existingById = profileData.id ? profiles.findIndex(p => p.id === profileData.id) : -1;
+  const existingByFp = existingById >= 0 ? existingById : profiles.findIndex(p => profileFp(p) === fp);
+  const id = profileData.id || (existingByFp >= 0 ? profiles[existingByFp].id : `prof-${Date.now()}`);
+
   const newProfile = {
     ...profileData,
     id,
     pcFolder: profileData.pcFolder || defaultPcFolder,
-    port: Number(profileData.port) || (profileData.protocol === 'sftp' ? 22 : 21),
+    port,
     updatedAt: new Date().toISOString()
   };
 
-  const existingIndex = profiles.findIndex(p => p.id === id);
-  if (existingIndex >= 0) {
-    profiles[existingIndex] = { ...profiles[existingIndex], ...newProfile };
+  if (existingByFp >= 0) {
+    profiles[existingByFp] = { ...profiles[existingByFp], ...newProfile };
   } else {
     profiles.push(newProfile);
   }

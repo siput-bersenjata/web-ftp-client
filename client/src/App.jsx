@@ -72,9 +72,15 @@ export default function App() {
 
   // Latest values for the WebSocket handler, which is registered once
   const liveRef = useRef({});
-  liveRef.current = { activeTabId, remotePath, localPath, profiles };
+  liveRef.current = { activeTabId, remotePath, localPath, profiles, tabs, ftpConnected };
   const profilesRef = useRef([]);
   profilesRef.current = profiles;
+  const tabsRef = useRef([]);
+  tabsRef.current = tabs;
+  const hasAutoOpenedRef = useRef(false);
+  const lastProfileFetchRef = useRef(0);
+  const tabPathsRef = useRef({});
+  const dirSizeCacheRef = useRef({});
   const refreshTimer = useRef(null);
 
   // Apply theme to document
@@ -102,14 +108,16 @@ export default function App() {
   // 1. Initial Load: Fetch profiles & Local directory
   useEffect(() => {
     if (!user) return;
-    loadProfiles();
+    hasAutoOpenedRef.current = false;
+    loadProfiles({ autoOpen: true });
     if (!isCloud) loadLocalFiles();
 
-    // Ambil ulang data saat jendela/tab difokuskan — agar perubahan dari perangkat
-    // lain terlihat (database bersama)
+    // Ambil ulang data saat jendela/tab difokuskan (maks 1x per 60 detik) — jangan pernah reset tab/folder aktif!
     const onFocus = () => {
+      const now = Date.now();
+      if (now - lastProfileFetchRef.current < 60000) return;
       store.invalidateCache();
-      loadProfiles();
+      loadProfiles({ autoOpen: false });
     };
     window.addEventListener('focus', onFocus);
 
@@ -168,14 +176,16 @@ export default function App() {
   // ---------------------------------------------------------------
   // Profil koneksi (store: localStorage / Firestore)
   // ---------------------------------------------------------------
-  const loadProfiles = async () => {
+  const loadProfiles = async ({ autoOpen = false } = {}) => {
+    lastProfileFetchRef.current = Date.now();
     try {
       let userProfiles = await profilesService.listProfiles(user);
 
       setProfiles(userProfiles);
       localStorage.setItem('ftp_profiles', JSON.stringify(userProfiles));
 
-      if (userProfiles.length > 0 && tabs.length === 0) {
+      if (autoOpen && !hasAutoOpenedRef.current && userProfiles.length > 0 && tabsRef.current.length === 0) {
+        hasAutoOpenedRef.current = true;
         const defaultProf = userProfiles[0];
         handleOpenSession(defaultProf);
       }
@@ -197,9 +207,14 @@ export default function App() {
     setLocalLoading(true);
     try {
       const data = await api.listLocal(targetPath);
+      const itemsWithCachedSizes = (data.items || []).map((item) => {
+        if (!item.isDirectory) return item;
+        const cached = dirSizeCacheRef.current[`local:${item.path}`];
+        return cached !== undefined ? { ...item, size: cached.size, sizePartial: cached.partial } : item;
+      });
       setLocalPath(data.currentPath);
       setLocalParent(data.parentPath || null);
-      setLocalItems(data.items);
+      setLocalItems(itemsWithCachedSizes);
       setLocalTotal(data.totalItems);
       setSelectedLocal([]);
     } catch (err) {
@@ -234,6 +249,7 @@ export default function App() {
   // Koneksi FTP
   // ---------------------------------------------------------------
   const handleOpenSession = async (profile) => {
+    const alreadyActive = profile.id === activeTabId && ftpConnected;
     setActiveProfileId(profile.id);
 
     const newTab = {
@@ -256,32 +272,32 @@ export default function App() {
 
     setActiveTabId(profile.id);
 
+    // Jika mengklik profil yang sedang aktif dan sudah terhubung, jangan reset folder!
+    if (alreadyActive) return;
+
     if (!isCloud && profile.pcFolder) {
       loadLocalFiles(profile.pcFolder);
     }
 
-    connectToRemote(profile);
+    const savedPath = tabPathsRef.current[profile.id] || profile.homeFolder || '/';
+    connectToRemote(profile, savedPath);
   };
 
-  const connectToRemote = async (profile) => {
+  const connectToRemote = async (profile, targetPath = null) => {
     if (!profile) return;
     setRemoteLoading(true);
     setRemoteError(null);
     const sessionId = profile.id;
+    const initialPath = targetPath || tabPathsRef.current[sessionId] || profile.homeFolder || '/';
     addLog(`Menghubungkan ke ${profile.host}:${profile.port || 21}...`);
 
     try {
-      if (isCloud) {
-        await api.testFtpConnection(profile);
-      } else {
+      if (!isCloud) {
         await api.connectFtp(sessionId, profile);
       }
-      setFtpConnected(true);
-      setRemoteError(null);
-      addLog(`230 Pengguna ${profile.username || 'anonymous'} berhasil login.`);
-      loadRemoteFiles(sessionId, profile.homeFolder || '/');
+      // Di mode cloud, langsung list direktori dalam 1 koneksi (tidak perlu testFtpConnection terpisah)
+      await loadRemoteFiles(sessionId, initialPath, { isConnecting: true, profile });
     } catch (err) {
-      // Gagal terkoneksi: Jangan tampilkan data dummy apapun!
       setFtpConnected(false);
       setRemoteItems([]);
       setRemoteTotal(0);
@@ -293,19 +309,34 @@ export default function App() {
     }
   };
 
-  const loadRemoteFiles = async (sessionId, path, { silent = false } = {}) => {
+  const loadRemoteFiles = async (sessionId, path, { silent = false, isConnecting = false, profile = null } = {}) => {
     if (!silent) setRemoteLoading(true);
     try {
+      const targetProfile = profile || getProfileById(sessionId);
       const data = isCloud
-        ? await api.ftpList(getProfileById(sessionId), path)
+        ? await api.ftpList(targetProfile, path)
         : await api.listFtp(sessionId, path);
-      setRemotePath(data.currentPath);
-      setRemoteItems(data.items || []);
+      const resolvedPath = data.currentPath || path || '/';
+      tabPathsRef.current[sessionId] = resolvedPath;
+
+      const itemsWithCachedSizes = (data.items || []).map((item) => {
+        if (!item.isDirectory) return item;
+        const cached = dirSizeCacheRef.current[`${sessionId}:${item.path}`];
+        return cached !== undefined ? { ...item, size: cached.size, sizePartial: cached.partial } : item;
+      });
+
+      setRemotePath(resolvedPath);
+      setRemoteItems(itemsWithCachedSizes);
       setRemoteTotal(data.totalItems || 0);
       setSelectedRemote([]);
       setRemoteError(null);
+      setFtpConnected(true);
+      if (isConnecting && targetProfile) {
+        addLog(`230 Pengguna ${targetProfile.username || 'anonymous'} berhasil login.`);
+      }
     } catch (err) {
       console.error('Remote list error:', err);
+      if (isConnecting) setFtpConnected(false);
       setRemoteError(err.message || 'Gagal memuat direktori remote.');
       setRemoteItems([]);
       setRemoteTotal(0);
@@ -313,6 +344,53 @@ export default function App() {
       addLog(`[Error] Gagal membaca folder remote ${path}: ${err.message}`);
     } finally {
       setRemoteLoading(false);
+    }
+  };
+
+  const handleCalculateRemoteDirSizes = async (folderItems) => {
+    if (!activeTabId || !folderItems || folderItems.length === 0) return;
+    const paths = folderItems.map((i) => i.path);
+    const profile = getProfileById(activeTabId);
+    try {
+      const data = isCloud
+        ? await api.ftpDirSize(profile, paths)
+        : await api.getFtpDirSize(activeTabId, paths);
+      const results = data.results || [];
+      const resultMap = new Map();
+      results.forEach((r) => {
+        dirSizeCacheRef.current[`${activeTabId}:${r.path}`] = { size: r.size, partial: r.partial };
+        resultMap.set(r.path, r);
+      });
+      setRemoteItems((prev) =>
+        prev.map((item) => {
+          const hit = resultMap.get(item.path);
+          return hit ? { ...item, size: hit.size, sizePartial: hit.partial } : item;
+        })
+      );
+    } catch (err) {
+      showToast(`Gagal menghitung ukuran folder: ${err.message}`, 'error');
+    }
+  };
+
+  const handleCalculateLocalDirSizes = async (folderItems) => {
+    if (isCloud || !folderItems || folderItems.length === 0) return;
+    const paths = folderItems.map((i) => i.path);
+    try {
+      const data = await api.getLocalDirSize(paths);
+      const results = data.results || [];
+      const resultMap = new Map();
+      results.forEach((r) => {
+        dirSizeCacheRef.current[`local:${r.path}`] = { size: r.size, partial: r.partial };
+        resultMap.set(r.path, r);
+      });
+      setLocalItems((prev) =>
+        prev.map((item) => {
+          const hit = resultMap.get(item.path);
+          return hit ? { ...item, size: hit.size, sizePartial: hit.partial } : item;
+        })
+      );
+    } catch (err) {
+      showToast(`Gagal menghitung ukuran folder lokal: ${err.message}`, 'error');
     }
   };
 
@@ -752,13 +830,19 @@ export default function App() {
   };
 
   const handleCloseTab = (id) => {
+    delete tabPathsRef.current[id];
     const updated = tabs.filter((t) => t.id !== id);
     setTabs(updated);
     setRemoteError(null);
     if (activeTabId === id) {
       if (updated.length > 0) {
-        setActiveTabId(updated[0].id);
-        setActiveProfileId(updated[0].id);
+        const nextTab = updated[0];
+        setActiveTabId(nextTab.id);
+        setActiveProfileId(nextTab.id);
+        const prof = profiles.find((p) => p.id === nextTab.id) || nextTab.profile;
+        if (prof) {
+          connectToRemote(prof, tabPathsRef.current[nextTab.id] || prof.homeFolder || '/');
+        }
       } else {
         setActiveTabId(null);
         setActiveProfileId(null);
@@ -799,13 +883,15 @@ export default function App() {
         tabs={tabs}
         activeTabId={activeTabId}
         onSelectTab={(id) => {
+          if (id === activeTabId && ftpConnected) return;
           setActiveTabId(id);
           setActiveProfileId(id);
           setRemoteError(null);
           const prof = profiles.find((p) => p.id === id) || tabs.find((t) => t.id === id)?.profile;
           if (prof) {
             if (!isCloud && prof.pcFolder) loadLocalFiles(prof.pcFolder);
-            connectToRemote(prof);
+            const savedPath = tabPathsRef.current[id] || prof.homeFolder || '/';
+            connectToRemote(prof, savedPath);
           }
         }}
         onCloseTab={handleCloseTab}
@@ -875,6 +961,7 @@ export default function App() {
               onTransferItem={(item) => handleTransferSingleItem(item, 'local')}
               onTransferSelected={handleUploadSelected}
               onStageFiles={isCloud ? handleStageFiles : null}
+              onCalculateDirSize={isCloud ? null : handleCalculateLocalDirSizes}
               recentlyTransferred={recentlyTransferred}
             />
 
@@ -918,6 +1005,7 @@ export default function App() {
               onTransferItem={(item) => handleTransferSingleItem(item, 'remote')}
               onTransferSelected={handleDownloadSelected}
               onDirectUpload={handleDirectUpload}
+              onCalculateDirSize={handleCalculateRemoteDirSizes}
               recentlyTransferred={recentlyTransferred}
               error={remoteError}
               onRetry={() => activeProfile && connectToRemote(activeProfile)}

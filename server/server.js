@@ -160,6 +160,16 @@ app.get('/api/local/shortcuts', (req, res) => {
   }
 });
 
+app.post('/api/local/dir-size', async (req, res) => {
+  try {
+    const { paths, path: singlePath } = req.body || {};
+    const data = await localService.getLocalDirSizes(paths || (singlePath ? [singlePath] : []));
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // 3. FTP Operations
 app.post('/api/ftp/test', async (req, res) => {
   try {
@@ -188,6 +198,18 @@ app.get('/api/ftp/list', async (req, res) => {
   try {
     const { sessionId, path: remotePath } = req.query;
     const data = await ftpService.list(sessionId, remotePath, (log) => {
+      broadcast({ type: 'FTP_LOG', payload: log });
+    });
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/ftp/dir-size', async (req, res) => {
+  try {
+    const { sessionId, paths, path: singlePath } = req.body || {};
+    const data = await ftpService.getDirectorySizes(sessionId, paths || (singlePath ? [singlePath] : []), (log) => {
       broadcast({ type: 'FTP_LOG', payload: log });
     });
     res.json(data);

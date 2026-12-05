@@ -120,6 +120,9 @@ export const api = {
   async ftpList(config, path) {
     return cloudCall('list', { config, path: path || '/' });
   },
+  async ftpDirSize(config, paths) {
+    return cloudCall('list', { config, action: 'dirSize', paths: Array.isArray(paths) ? paths : [paths] });
+  },
   async ftpMkdir(config, parentPath, name) {
     return cloudCall('mkdir', { config, parentPath, name });
   },
@@ -173,6 +176,17 @@ export const api = {
     const res = await fetch(`${API_BASE}/local/shortcuts`, { cache: 'no-store' });
     if (!res.ok) return [];
     return res.json();
+  },
+
+  async getLocalDirSize(paths) {
+    const res = await fetch(`${API_BASE}/local/dir-size`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths: Array.isArray(paths) ? paths : [paths] })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Gagal menghitung ukuran folder lokal');
+    return data;
   },
 
   async createLocalFolder(parentPath, name) {
@@ -235,6 +249,17 @@ export const api = {
     const res = await fetch(`${API_BASE}/ftp/list?${query.toString()}&_t=${Date.now()}`, { cache: 'no-store' });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Failed to list remote folder');
+    return data;
+  },
+
+  async getFtpDirSize(sessionId, paths) {
+    const res = await fetch(`${API_BASE}/ftp/dir-size`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId, paths: Array.isArray(paths) ? paths : [paths] })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Gagal menghitung ukuran folder remote');
     return data;
   },
 

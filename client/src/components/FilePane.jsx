@@ -27,7 +27,9 @@ import {
   WifiOff,
   KeyRound,
   AlertCircle,
-  MoreVertical
+  MoreVertical,
+  Loader2,
+  Calculator
 } from 'lucide-react';
 
 export default function FilePane({
@@ -53,7 +55,8 @@ export default function FilePane({
   onTransferItem = null,
   onTransferSelected = null,
   onDirectUpload = null,
-  onStageFiles = null
+  onStageFiles = null,
+  onCalculateDirSize = null
 }) {
   const fileInputRef = React.useRef(null);
   const stageInputRef = React.useRef(null);
@@ -65,7 +68,27 @@ export default function FilePane({
   const [sortAsc, setSortAsc] = useState(true);
   const [isDragOver, setIsDragOver] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [calculatingDirs, setCalculatingDirs] = useState(() => new Set());
   const toolsRef = React.useRef(null);
+
+  const triggerCalcDirSize = async (folderItems) => {
+    if (!onCalculateDirSize || !folderItems || folderItems.length === 0) return;
+    const paths = folderItems.map((f) => f.path);
+    setCalculatingDirs((prev) => {
+      const next = new Set(prev);
+      paths.forEach((p) => next.add(p));
+      return next;
+    });
+    try {
+      await onCalculateDirSize(folderItems);
+    } finally {
+      setCalculatingDirs((prev) => {
+        const next = new Set(prev);
+        paths.forEach((p) => next.delete(p));
+        return next;
+      });
+    }
+  };
 
   useEffect(() => {
     setInputPath(currentPath || '');
@@ -127,9 +150,16 @@ export default function FilePane({
     let valA = a[sortField];
     let valB = b[sortField];
     if (sortField === 'size') {
-      valA = valA || 0;
-      valB = valB || 0;
+      valA = valA ?? -1;
+      valB = valB ?? -1;
       return sortAsc ? valA - valB : valB - valA;
+    }
+    if (sortField === 'modifiedDate') {
+      const tA = valA ? Date.parse(valA) : 0;
+      const tB = valB ? Date.parse(valB) : 0;
+      const safeA = Number.isNaN(tA) ? 0 : tA;
+      const safeB = Number.isNaN(tB) ? 0 : tB;
+      return sortAsc ? safeA - safeB : safeB - safeA;
     }
     if (typeof valA === 'string') {
       return sortAsc
@@ -624,6 +654,19 @@ export default function FilePane({
             {filteredItems.length} dari {items.length}
           </span>
         )}
+        {onCalculateDirSize && items.some((i) => i.isDirectory && (i.size === null || i.size === undefined)) && (
+          <button
+            type="button"
+            className="btn"
+            style={{ height: '24px', fontSize: '11px', padding: '0 8px', gap: '4px', whiteSpace: 'nowrap' }}
+            title="Hitung ukuran semua folder di direktori ini"
+            disabled={calculatingDirs.size > 0}
+            onClick={() => triggerCalcDirSize(items.filter((i) => i.isDirectory && (i.size === null || i.size === undefined)))}
+          >
+            {calculatingDirs.size > 0 ? <Loader2 size={11} className="animate-spin" /> : <Calculator size={11} />}
+            <span>Hitung Ukuran Folder</span>
+          </button>
+        )}
       </div>
 
       {/* File Table or Error View */}
@@ -782,7 +825,41 @@ export default function FilePane({
                     </div>
                   </td>
                   <td style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
-                    {formatSize(item.size)}
+                    {item.isDirectory ? (
+                      calculatingDirs.has(item.path) ? (
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: 'var(--primary)', fontSize: '11px' }}>
+                          <Loader2 size={11} className="animate-spin" />
+                        </span>
+                      ) : item.size !== null && item.size !== undefined ? (
+                        <span title={item.sizePartial ? 'Perkiraan sebagian (folder sangat besar)' : 'Total ukuran folder'}>
+                          {item.sizePartial ? '~' : ''}{formatSize(item.size)}
+                        </span>
+                      ) : onCalculateDirSize ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            triggerCalcDirSize([item]);
+                          }}
+                          title="Klik untuk hitung ukuran folder"
+                          style={{
+                            border: 'none',
+                            background: 'transparent',
+                            color: 'var(--text-muted)',
+                            cursor: 'pointer',
+                            fontSize: '11px',
+                            padding: '0 4px',
+                            borderRadius: '4px'
+                          }}
+                        >
+                          —
+                        </button>
+                      ) : (
+                        <span style={{ color: 'var(--text-muted)' }}>—</span>
+                      )
+                    ) : (
+                      formatSize(item.size)
+                    )}
                   </td>
                   <td style={{ color: 'var(--text-secondary)' }}>{formatDate(item.modifiedDate)}</td>
                   <td style={{ color: 'var(--text-muted)' }}>{item.type}</td>
@@ -845,6 +922,18 @@ export default function FilePane({
             >
               <Folder size={13} color="#f59e0b" />
               <span>Buka Folder</span>
+            </div>
+          )}
+          {contextMenu.item.isDirectory && onCalculateDirSize && (
+            <div
+              className="context-menu-item"
+              onClick={() => {
+                triggerCalcDirSize([contextMenu.item]);
+                setContextMenu(null);
+              }}
+            >
+              <Calculator size={13} color="var(--primary)" />
+              <span>Hitung Ukuran Folder</span>
             </div>
           )}
           <div

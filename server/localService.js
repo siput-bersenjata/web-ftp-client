@@ -117,6 +117,56 @@ function getLocalShortcuts() {
   return shortcuts.filter(s => fs.existsSync(s.path));
 }
 
+async function getLocalDirSizes(paths = [], { maxMs = 15000, maxDepth = 10 } = {}) {
+  const targetPaths = (Array.isArray(paths) ? paths : [paths]).filter(Boolean).slice(0, 50);
+  const perBudget = Math.max(1500, Math.floor(maxMs / Math.max(1, targetPaths.length)));
+  const results = [];
+
+  for (const rootPath of targetPaths) {
+    const deadline = Date.now() + perBudget;
+    let size = 0;
+    let fileCount = 0;
+    let folderCount = 0;
+    let partial = false;
+
+    const walk = async (dirPath, depth) => {
+      if (Date.now() > deadline || depth > maxDepth) {
+        partial = true;
+        return;
+      }
+      let entries;
+      try {
+        entries = await fs.readdir(dirPath, { withFileTypes: true });
+      } catch {
+        partial = true;
+        return;
+      }
+      for (const entry of entries) {
+        if (Date.now() > deadline) {
+          partial = true;
+          return;
+        }
+        const full = path.join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+          folderCount += 1;
+          await walk(full, depth + 1);
+        } else {
+          fileCount += 1;
+          try {
+            const st = await fs.stat(full);
+            size += st.size || 0;
+          } catch {}
+        }
+      }
+    };
+
+    await walk(path.resolve(rootPath), 0);
+    results.push({ path: rootPath, size, fileCount, folderCount, partial });
+  }
+
+  return { results };
+}
+
 module.exports = {
   listLocalDirectory,
   createLocalDirectory,
@@ -124,6 +174,7 @@ module.exports = {
   renameLocalItem,
   getFileType,
   getAvailableDrives,
-  getLocalShortcuts
+  getLocalShortcuts,
+  getLocalDirSizes
 };
 

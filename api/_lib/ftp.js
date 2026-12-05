@@ -109,20 +109,141 @@ function normalizePath(p) {
   return path;
 }
 
+function formatPermissions(perms, isDir) {
+  if (!perms) return isDir ? 'drwxr-xr-x' : '-rw-r--r--';
+  if (typeof perms === 'string') return perms;
+  if (typeof perms === 'object') {
+    const numToRwx = (n) => {
+      if (typeof n === 'string' && /^[rwx-]+$/i.test(n)) return n;
+      const num = typeof n === 'number' ? n : parseInt(n, 10) || 0;
+      const r = (num & 4) ? 'r' : '-';
+      const w = (num & 2) ? 'w' : '-';
+      const x = (num & 1) ? 'x' : '-';
+      return `${r}${w}${x}`;
+    };
+    const prefix = isDir ? 'd' : '-';
+    const u = numToRwx(perms.user ?? (isDir ? 7 : 6));
+    const g = numToRwx(perms.group ?? (isDir ? 5 : 4));
+    const o = numToRwx(perms.world ?? perms.other ?? (isDir ? 5 : 4));
+    return `${prefix}${u}${g}${o}`;
+  }
+  return isDir ? 'drwxr-xr-x' : '-rw-r--r--';
+}
+
+function parseFtpDate(info) {
+  if (!info) return '';
+
+  // 1. SFTP modifyTime (epoch ms)
+  if (typeof info.modifyTime === 'number' && info.modifyTime > 0) {
+    const d = new Date(info.modifyTime);
+    if (!isNaN(d.getTime())) return d.toISOString();
+  }
+
+  // 2. basic-ftp MLSD/MDTM Date object (non-2001 fallback)
+  if (info.modifiedAt instanceof Date && !isNaN(info.modifiedAt.getTime())) {
+    if (info.modifiedAt.getFullYear() !== 2001) {
+      return info.modifiedAt.toISOString();
+    }
+  }
+
+  // 3. stats.mtime
+  if (info.stats && info.stats.mtime) {
+    const d = new Date(info.stats.mtime);
+    if (!isNaN(d.getTime())) return d.toISOString();
+  }
+
+  // 4. Raw string from LIST (rawModifiedAt or date)
+  const raw = info.rawModifiedAt || info.date;
+  if (!raw || typeof raw !== 'string') return '';
+
+  const trimmed = raw.trim().replace(/\s+/g, ' ');
+  const months = {
+    jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
+    jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11
+  };
+
+  // Case A: "May 13 12:42" or "13 May 12:42"
+  let timeMatch = trimmed.match(/^([A-Za-z]{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2})$/);
+  let monStr, day, hour, min;
+  if (timeMatch) {
+    monStr = timeMatch[1].toLowerCase();
+    day = parseInt(timeMatch[2], 10);
+    hour = parseInt(timeMatch[3], 10);
+    min = parseInt(timeMatch[4], 10);
+  } else {
+    timeMatch = trimmed.match(/^(\d{1,2})\s+([A-Za-z]{3})\s+(\d{1,2}):(\d{2})$/);
+    if (timeMatch) {
+      day = parseInt(timeMatch[1], 10);
+      monStr = timeMatch[2].toLowerCase();
+      hour = parseInt(timeMatch[3], 10);
+      min = parseInt(timeMatch[4], 10);
+    }
+  }
+  if (timeMatch && months[monStr] !== undefined) {
+    const now = new Date();
+    const currentYear = now.getFullYear();
+    let candidate = new Date(currentYear, months[monStr], day, hour, min, 0);
+    const twoDaysFromNow = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000);
+    if (candidate > twoDaysFromNow) {
+      candidate = new Date(currentYear - 1, months[monStr], day, hour, min, 0);
+    }
+    return candidate.toISOString();
+  }
+
+  // Case B: "Sep 18 2024" or "18 Sep 2024"
+  let yearMatch = trimmed.match(/^([A-Za-z]{3})\s+(\d{1,2})\s+(\d{4})$/);
+  let year;
+  if (yearMatch) {
+    monStr = yearMatch[1].toLowerCase();
+    day = parseInt(yearMatch[2], 10);
+    year = parseInt(yearMatch[3], 10);
+  } else {
+    yearMatch = trimmed.match(/^(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})$/);
+    if (yearMatch) {
+      day = parseInt(yearMatch[1], 10);
+      monStr = yearMatch[2].toLowerCase();
+      year = parseInt(yearMatch[3], 10);
+    }
+  }
+  if (yearMatch && months[monStr] !== undefined) {
+    return new Date(year, months[monStr], day, 0, 0, 0).toISOString();
+  }
+
+  // Case C: "yyyy-mm-dd HH:MM" or DOS "05-13-26 12:42PM" or ISO
+  try {
+    const d = new Date(trimmed);
+    if (!isNaN(d.getTime())) {
+      if (d.getFullYear() === 2001 && !trimmed.includes('2001')) {
+        d.setFullYear(new Date().getFullYear());
+      }
+      return d.toISOString();
+    }
+  } catch {}
+
+  return '';
+}
+
 /** Map item remote ke format standar yang dipakai FilePane. */
 function mapItem(name, info, currentPath) {
-  const isDir = !!(info.isDirectory || (info.stats && info.stats.isDirectory && info.stats.isDirectory()));
+  const isDir = !!(
+    info.isDirectory ||
+    info.type === 'd' ||
+    (info.stats && info.stats.isDirectory && info.stats.isDirectory())
+  );
   const fullPath = currentPath === '/' ? `/${name}` : `${currentPath.replace(/\/+$/, '')}/${name}`;
-  const size = isDir ? 0 : Number(info.size || (info.stats && info.stats.size) || 0);
-  const mtime = info.modifiedAt || (info.stats && info.stats.mtime) || null;
+  const size = isDir ? null : Number(info.size ?? (info.stats && info.stats.size) ?? 0);
+  const modifiedDate = parseFtpDate(info);
+  const attribute = info.rights
+    ? formatPermissions(info.rights, isDir)
+    : formatPermissions(info.permissions, isDir);
   return {
     name,
     path: fullPath,
     size,
     isDirectory: isDir,
     type: isDir ? 'Folder' : 'File',
-    modifiedDate: mtime ? new Date(mtime).toISOString() : '',
-    attribute: isDir ? 'drwxr-xr-x' : '-rw-r--r--',
+    modifiedDate,
+    attribute,
   };
 }
 
@@ -140,5 +261,51 @@ function sendError(res, err, status = 500) {
   res.status(status).json({ error: message });
 }
 
+/** Hitung ukuran folder remote secara rekursif dengan batas waktu agar aman untuk serverless. */
+async function computeRemoteDirSize(conn, rootPath, { maxMs = 22000, maxDepth = 8 } = {}) {
+  const deadline = Date.now() + maxMs;
+  let size = 0;
+  let fileCount = 0;
+  let folderCount = 0;
+  let partial = false;
+
+  async function walk(dirPath, depth) {
+    if (Date.now() > deadline || depth > maxDepth) {
+      partial = true;
+      return;
+    }
+    let entries;
+    try {
+      entries = await conn.client.list(dirPath);
+    } catch {
+      partial = true;
+      return;
+    }
+    for (const entry of entries) {
+      if (Date.now() > deadline) {
+        partial = true;
+        return;
+      }
+      if (!entry || entry.name === '.' || entry.name === '..') continue;
+      const isDir = !!(
+        entry.isDirectory ||
+        entry.type === 'd' ||
+        (entry.stats && entry.stats.isDirectory && entry.stats.isDirectory())
+      );
+      if (isDir) {
+        folderCount += 1;
+        const subPath = dirPath === '/' ? `/${entry.name}` : `${dirPath.replace(/\/+$/, '')}/${entry.name}`;
+        await walk(subPath, depth + 1);
+      } else {
+        fileCount += 1;
+        size += Number(entry.size ?? (entry.stats && entry.stats.size) ?? 0);
+      }
+    }
+  }
+
+  await walk(normalizePath(rootPath), 0);
+  return { path: normalizePath(rootPath), size, fileCount, folderCount, partial };
+}
+
 // setCors sekarang di-supply dari ./security (allow-list origin)
-module.exports = { withConnection, normalizeConfig, normalizePath, mapItem, parentOf, sendError, setCors };
+module.exports = { withConnection, normalizeConfig, normalizePath, mapItem, parentOf, sendError, setCors, computeRemoteDirSize };

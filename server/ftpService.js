@@ -24,7 +24,7 @@ function formatPermissions(perms, isDir) {
 }
 
 function parseFtpDate(item) {
-  if (!item) return new Date().toISOString();
+  if (!item) return '';
 
   // 1. If basic-ftp or driver already provides a valid Date object with non-2001 year
   if (item.modifiedAt instanceof Date && !isNaN(item.modifiedAt.getTime())) {
@@ -36,7 +36,7 @@ function parseFtpDate(item) {
   // 2. Pick the raw string (rawModifiedAt or date)
   const raw = item.rawModifiedAt || item.date;
   if (!raw || typeof raw !== 'string') {
-    return new Date().toISOString();
+    return '';
   }
 
   const trimmed = raw.trim().replace(/\s+/g, ' ');
@@ -45,40 +45,54 @@ function parseFtpDate(item) {
     jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11
   };
 
-  // Case A: UNIX ls format with time: "May 13 12:42" or "Oct 15 15:11"
-  const timeMatch = trimmed.match(/^([A-Za-z]{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2})$/);
+  // Case A: UNIX ls format with time: "May 13 12:42" or "13 May 12:42"
+  let timeMatch = trimmed.match(/^([A-Za-z]{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2})$/);
+  let monStr, day, hour, min;
   if (timeMatch) {
-    const monStr = timeMatch[1].toLowerCase();
-    const day = parseInt(timeMatch[2], 10);
-    const hour = parseInt(timeMatch[3], 10);
-    const min = parseInt(timeMatch[4], 10);
-
-    if (months[monStr] !== undefined) {
-      const now = new Date();
-      const currentYear = now.getFullYear();
-      let candidate = new Date(currentYear, months[monStr], day, hour, min, 0);
-
-      // In unix ls, time without year means within past 6 months.
-      // If candidate is > 2 days in the future, it must be from the previous year.
-      const twoDaysFromNow = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000);
-      if (candidate > twoDaysFromNow) {
-        candidate = new Date(currentYear - 1, months[monStr], day, hour, min, 0);
-      }
-      return candidate.toISOString();
+    monStr = timeMatch[1].toLowerCase();
+    day = parseInt(timeMatch[2], 10);
+    hour = parseInt(timeMatch[3], 10);
+    min = parseInt(timeMatch[4], 10);
+  } else {
+    timeMatch = trimmed.match(/^(\d{1,2})\s+([A-Za-z]{3})\s+(\d{1,2}):(\d{2})$/);
+    if (timeMatch) {
+      day = parseInt(timeMatch[1], 10);
+      monStr = timeMatch[2].toLowerCase();
+      hour = parseInt(timeMatch[3], 10);
+      min = parseInt(timeMatch[4], 10);
     }
   }
+  if (timeMatch && months[monStr] !== undefined) {
+    const now = new Date();
+    const currentYear = now.getFullYear();
+    let candidate = new Date(currentYear, months[monStr], day, hour, min, 0);
 
-  // Case B: UNIX ls format with year: "Sep 18 2024" or "Apr 9 2025"
-  const yearMatch = trimmed.match(/^([A-Za-z]{3})\s+(\d{1,2})\s+(\d{4})$/);
-  if (yearMatch) {
-    const monStr = yearMatch[1].toLowerCase();
-    const day = parseInt(yearMatch[2], 10);
-    const year = parseInt(yearMatch[3], 10);
-
-    if (months[monStr] !== undefined) {
-      const candidate = new Date(year, months[monStr], day, 0, 0, 0);
-      return candidate.toISOString();
+    // In unix ls, time without year means within past 6 months.
+    // If candidate is > 2 days in the future, it must be from the previous year.
+    const twoDaysFromNow = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000);
+    if (candidate > twoDaysFromNow) {
+      candidate = new Date(currentYear - 1, months[monStr], day, hour, min, 0);
     }
+    return candidate.toISOString();
+  }
+
+  // Case B: UNIX ls format with year: "Sep 18 2024" or "18 Sep 2024"
+  let yearMatch = trimmed.match(/^([A-Za-z]{3})\s+(\d{1,2})\s+(\d{4})$/);
+  let year;
+  if (yearMatch) {
+    monStr = yearMatch[1].toLowerCase();
+    day = parseInt(yearMatch[2], 10);
+    year = parseInt(yearMatch[3], 10);
+  } else {
+    yearMatch = trimmed.match(/^(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})$/);
+    if (yearMatch) {
+      day = parseInt(yearMatch[1], 10);
+      monStr = yearMatch[2].toLowerCase();
+      year = parseInt(yearMatch[3], 10);
+    }
+  }
+  if (yearMatch && months[monStr] !== undefined) {
+    return new Date(year, months[monStr], day, 0, 0, 0).toISOString();
   }
 
   // Case C: Standard parse fallback (e.g. ISO or Windows format: "05-13-26 12:42PM")
@@ -92,7 +106,7 @@ function parseFtpDate(item) {
     }
   } catch {}
 
-  return new Date().toISOString();
+  return '';
 }
 
 class FTPService {
@@ -307,6 +321,67 @@ class FTPService {
 
   list(sessionId, remotePath, onLog = () => {}) {
     return this.withSession(sessionId, onLog, s => this._list(s, sessionId, remotePath, onLog));
+  }
+
+  getDirectorySizes(sessionId, paths = [], onLog = () => {}) {
+    return this.withSession(sessionId, onLog, s => this._dirSizes(s, paths));
+  }
+
+  async _dirSizes(session, paths = [], { maxMs = 25000, maxDepth = 8 } = {}) {
+    const targetPaths = (Array.isArray(paths) ? paths : [paths]).filter(Boolean).slice(0, 30);
+    const perBudget = Math.max(3000, Math.floor(maxMs / Math.max(1, targetPaths.length)));
+    const results = [];
+
+    for (const rootPath of targetPaths) {
+      const deadline = Date.now() + perBudget;
+      let size = 0;
+      let fileCount = 0;
+      let folderCount = 0;
+      let partial = false;
+
+      const walk = async (dirPath, depth) => {
+        if (Date.now() > deadline || depth > maxDepth) {
+          partial = true;
+          return;
+        }
+        let entries;
+        try {
+          if (session.type === 'sftp') {
+            entries = await session.client.list(dirPath);
+          } else {
+            entries = await session.client.list(dirPath);
+          }
+        } catch {
+          partial = true;
+          return;
+        }
+        for (const entry of entries) {
+          if (Date.now() > deadline) {
+            partial = true;
+            return;
+          }
+          if (!entry || entry.name === '.' || entry.name === '..') continue;
+          const isDir = session.type === 'sftp' ? entry.type === 'd' : entry.isDirectory;
+          if (isDir) {
+            folderCount += 1;
+            const subPath = path.posix.join(dirPath, entry.name);
+            await walk(subPath, depth + 1);
+          } else {
+            fileCount += 1;
+            size += Number(entry.size || 0);
+          }
+        }
+      };
+
+      await walk(rootPath, 0);
+      results.push({ path: rootPath, size, fileCount, folderCount, partial });
+    }
+
+    // Restore current directory for FTP session
+    if (session.type === 'ftp' && session.currentPath) {
+      try { await session.client.cd(session.currentPath); } catch {}
+    }
+    return { results };
   }
 
   async _list(session, sessionId, remotePath, onLog) {

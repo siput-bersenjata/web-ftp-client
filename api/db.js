@@ -28,6 +28,30 @@ function ok(res, obj) {
   return res.status(200).json(obj);
 }
 
+function dedupeProfiles(list) {
+  const map = new Map();
+  for (const p of list || []) {
+    if (!p || !p.id || !p.host) continue;
+    const fp = [
+      String(p.ownerId || '').trim().toLowerCase(),
+      String(p.protocol || 'ftp').trim().toLowerCase(),
+      String(p.host || '').trim().toLowerCase(),
+      Number(p.port) || (p.protocol === 'sftp' ? 22 : 21),
+      String(p.username || '').trim().toLowerCase(),
+      String(p.name || p.host || '').trim().toLowerCase(),
+    ].join('|');
+    const prev = map.get(fp);
+    if (!prev) {
+      map.set(fp, p);
+    } else {
+      const ta = new Date(prev.updatedAt || prev.createdAt || 0).getTime() || 0;
+      const tb = new Date(p.updatedAt || p.createdAt || 0).getTime() || 0;
+      if (tb >= ta) map.set(fp, p);
+    }
+  }
+  return Array.from(map.values());
+}
+
 module.exports = async function handler(req, res) {
   if (setCors(req, res)) return;
   res.setHeader('Cache-Control', 'no-store');
@@ -201,18 +225,20 @@ module.exports = async function handler(req, res) {
           if (!users.some((u) => u.role === 'admin')) {
             return res.status(400).json({ error: 'Harus ada minimal satu akun admin.' });
           }
-          const profiles = inProfiles
-            .filter((p) => p && p.id && p.host)
-            .map((p) => ({ ...p, ownerId: String(p.ownerId || '').toLowerCase() || db.userKey(user) }));
+          const profiles = dedupeProfiles(
+            inProfiles
+              .filter((p) => p && p.id && p.host)
+              .map((p) => ({ ...p, ownerId: String(p.ownerId || '').toLowerCase() || db.userKey(user) }))
+          );
           merged = { ...data, users, profiles };
         } else {
           const selfKey = db.userKey(user);
-          const profiles = [
+          const profiles = dedupeProfiles([
             ...data.profiles.filter((p) => String(p.ownerId || '').toLowerCase() !== selfKey),
             ...inProfiles
               .filter((p) => p && p.id && p.host && String(p.ownerId || '').toLowerCase() === selfKey)
               .map((p) => ({ ...p, ownerId: selfKey })),
-          ];
+          ]);
           merged = { ...data, profiles };
         }
         await db.writeDb(merged);
